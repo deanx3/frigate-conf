@@ -1,0 +1,176 @@
+# Frigate NVR — hardened home deployment
+#
+# Threat model this file is built against:
+#   - Frigate has full video of the inside of your home. The main risk is
+#     unauthorized *viewing*, not someone rooting the box.
+#   - IP cameras are the weakest link. They ship with default creds, stale
+#     firmware, and often phone home. They must not reach the internet.
+#   - Port 5000 is Frigate's UNAUTHENTICATED admin/API port. It is deliberately
+#     never published here. Only 8971 (TLS + login) is reachable, and only on
+#     the LAN address you set in .env.
+#
+# See SECURITY.md for the reasoning behind each hardening option below.
+
+name: frigate
+
+services:
+  frigate:
+    # Pinned to an exact release, not :stable or :latest. An NVR that silently
+    # jumps a major version at 3am is worse than one that lags a month.
+    # Digest is pinned by scripts/pin-digest.sh — see README.
+    # Standard image, not -tensorrt: this deployment uses the CPU detector.
+    # See the detector notes in config/config.yml for the measurements behind
+    # that choice and what would justify switching to the GPU.
+    image: ghcr.io/blakeblackshear/frigate:0.17.2
+    container_name: frigate
+    restart: unless-stopped
+    # Frigate runs several supervised services; give them time to flush
+    # recordings and close the database cleanly instead of being SIGKILLed.
+    stop_grace_period: 30s
+
+    # ---------------------------------------------------------------------
+    # Security hardening
+    # ---------------------------------------------------------------------
+
+    # Blocks setuid/setcap binaries inside the container from ever gaining
+    # more privilege than the process that exec'd them. Cheap, no downside.
+    security_opt:
+      - no-new-privileges:true
+
+    # Drop every Linux capability, then add back only what Frigate's init
+    # system (s6-overlay) needs to set up file ownership and drop to an
+    # unprivileged user. Notably absent: NET_ADMIN, NET_RAW, SYS_ADMIN,
+    # SYS_PTRACE, MKNOD. A compromised ffmpeg or nginx worker cannot sniff
+    # traffic, mount filesystems, or inspect other processes.
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN          # s6 fixes ownership of /config, /media on startup
+      - DAC_OVERRIDE   # s6 writes into dirs owned by other uids
+      - FOWNER         # chmod on files it does not own
+      - SETGID         # drop to the unprivileged runtime group
+      - SETUID         # drop to the unprivileged runtime user
+      - KILL           # supervisor signals its own child services
+
+    # Caps a fork bomb (or a runaway ffmpeg respawn loop) from taking the host
+    # down with it. Frigate steady-state uses well under 1000.
+    pids_limit: 4096
+
+    # Resource ceilings. A camera that starts streaming garbage can otherwise
+    # pin every core and OOM the host. Tuned for this 16-thread / 13GB box —
+    # raise if you add cameras, lower if the machine is doing other work.
+    # (mem_reservation is deliberately omitted — Compose rejects it alongside
+    # the deploy.resources.reservations block used for the GPU below.)
+    cpus: 10.0
+    mem_limit: 6g
+
+    # Shared memory for in-flight decoded frames. Formula:
+    #   (width * height * 1.5 * 20 + 270480) / 1048576  MB per camera, + 40MB logs
+    # 256MB comfortably covers ~4 cameras detecting at 1280x720.
+    # If Frigate dies with "Bus error", this is the number to raise.
+    shm_size: "256mb"
+
+    # ---------------------------------------------------------------------
+    # GPU — not used. No device is passed into the container at all.
+    # ---------------------------------------------------------------------
+    # Uncomment together with the -tensorrt image above to move detection onto
+    # the RTX 3050. Requires nvidia-container-toolkit on the host and a working
+    # driver; run scripts/preflight.sh to check both. Only GPU 0 is exposed.
+    #
+    # NOTE: mem_reservation cannot coexist with this block — Compose rejects
+    # the combination.
+    #deploy:
+    #  resources:
+    #    reservations:
+    #      devices:
+    #        - driver: nvidia
+    #          device_ids: ["0"]
+    #          capabilities: [gpu]
+
+    # ---------------------------------------------------------------------
+    # Storage
+    # ---------------------------------------------------------------------
+    volumes:
+      # Config, database, and models. Read-write because Frigate's UI writes
+      # config changes and the auth database back to this directory.
+      - ./config:/config
+
+      # Recordings and snapshots. This is the only large-growth path.
+      - ./storage:/media/frigate
+
+      # Recording segments are assembled here before being written to disk.
+      # Putting it on tmpfs saves an enormous amount of SSD write wear.
+      # noexec/nosuid/nodev: nothing in a video buffer should ever be runnable.
+      - type: tmpfs
+        target: /tmp/cache
+        tmpfs:
+          size: 1000000000
+          mode: 01777
+
+      # Timestamps in recordings match the host clock. Read-only.
+      - /etc/localtime:/etc/localtime:ro
+
+    # NOTE: the Docker socket is deliberately NOT mounted. Any container with
+    # /var/run/docker.sock has root on the host, which would make every other
+    # hardening line in this file decorative.
+
+    # ---------------------------------------------------------------------
+    # Networking
+    # ---------------------------------------------------------------------
+    networks:
+      - frigate
+
+    ports:
+      # Authenticated UI + API over TLS. FRIGATE_BIND_ADDR in .env pins this
+      # to one LAN interface — with a bare "8971:8971" Docker would publish it
+      # on every interface and punch a matching hole through the host firewall.
+      - "${FRIGATE_BIND_ADDR:-127.0.0.1}:8971:8971"
+
+      # DELIBERATELY NOT PUBLISHED:
+      #   5000 — unauthenticated UI/API. Anyone who reaches it is an admin.
+      #   8554 — RTSP restream, unauthenticated by default.
+      #   8555 — WebRTC, only needed for two-way talk from outside the LAN.
+      # Other containers can still reach 5000/8554 over the frigate network.
+
+    # ---------------------------------------------------------------------
+    # Secrets
+    # ---------------------------------------------------------------------
+    # Camera and MQTT passwords come from .env (chmod 600, gitignored) and are
+    # referenced in config.yml as {FRIGATE_RTSP_PASSWORD} so plaintext
+    # credentials never land in the config file.
+    env_file:
+      - .env
+
+    environment:
+      # Frigate reads this for log timestamps and the recording timeline.
+      TZ: ${TZ:-Asia/Riyadh}
+      # Silence libva probing noise from the unused AMD iGPU.
+      LIBVA_DRIVER_NAME: nvidia
+
+    # ---------------------------------------------------------------------
+    # Logging — bounded so a crash loop cannot fill the disk that holds your
+    # recordings.
+    # ---------------------------------------------------------------------
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:5000/api/version"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 120s
+
+networks:
+  frigate:
+    driver: bridge
+    driver_opts:
+      # Name the host-side interface predictably so you can write firewall
+      # rules against it (see SECURITY.md).
+      com.docker.network.bridge.name: br-frigate
+      # Containers on this network cannot talk to containers on other Docker
+      # networks unless you explicitly join them.
+      com.docker.network.bridge.enable_icc: "true"

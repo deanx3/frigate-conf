@@ -1,0 +1,377 @@
+# Frigate 0.17.x configuration — hardened home setup
+#
+# Configured for one EZVIZ CS-C6N at 192.168.1.253.
+# After editing, validate before restarting:
+#   docker compose exec frigate python3 -m frigate --validate-config
+
+mqtt:
+  # Disabled by default. An unauthenticated broker on your LAN is an easy way
+  # to leak "is anyone home" telemetry. Only turn this on for Home Assistant,
+  # and point it at a broker that requires a username and password.
+  enabled: false
+  # host: 192.168.1.20
+  # port: 1883
+  # user: "{FRIGATE_MQTT_USER}"
+  # password: "{FRIGATE_MQTT_PASSWORD}"
+  # tls_ca_certs: /config/mqtt-ca.crt
+
+# ---------------------------------------------------------------------------
+# Authentication
+# ---------------------------------------------------------------------------
+auth:
+  enabled: true
+
+  # Port 8971 serves HTTPS (see tls below), so the session cookie is marked
+  # Secure and will never be sent over a plaintext connection.
+  cookie_secure: true
+
+  # Throttle password guessing. Format is a comma-separated list of limits.
+  # 1/second means an attacker gets ~86k guesses/day instead of millions.
+  failed_login_rate_limit: "1/second,5/minute,50/hour"
+
+  # 12h sessions instead of the 24h default. Frigate refreshes an active
+  # session automatically, so this mostly limits how long a stolen cookie
+  # from an idle browser stays useful.
+  session_length: 43200
+  refresh_time: 1800
+
+  # OWASP-recommended PBKDF2-SHA256 iteration count. This is the default;
+  # stated explicitly so an upstream change does not silently weaken it.
+  hash_iterations: 600000
+
+  # Only relevant if you later put a reverse proxy in front. Leave empty so
+  # login rate limiting keys off the real socket address rather than a
+  # client-supplied X-Forwarded-For header.
+  trusted_proxies: []
+
+tls:
+  # HTTPS on 8971 using a self-signed cert Frigate generates on first start.
+  # Your browser will warn once; accept and pin the exception. Self-signed
+  # still protects the login password and video stream from anyone else on
+  # your Wi-Fi, which is the actual threat on a home LAN.
+  # To use a real cert, drop fullchain.pem and privkey.pem into /config/certs.
+  enabled: true
+
+networking:
+  ipv6:
+    # No IPv6 listener. One less reachable surface, and it avoids the case
+    # where a LAN-only IPv4 bind is bypassed by a globally-routable IPv6
+    # address handed out by your ISP.
+    enabled: false
+
+# ---------------------------------------------------------------------------
+# Detector — CPU
+# ---------------------------------------------------------------------------
+# Measured on this hardware with one camera at 512x288/5fps:
+#   inference 11.6 ms, detector 18.4% of one core, 32.6% of one core total,
+#   host load average 0.32 on 16 threads.
+#
+# The RTX 3050 was evaluated and deliberately not used. It would save roughly
+# a quarter of one core out of sixteen, because the expensive part a GPU
+# normally solves — video decoding — barely exists here: the record stream is
+# stream-copied (never decoded) and the detect stream is only 512x288. Running
+# a discrete GPU 24/7 on a laptop for that is a bad trade in heat, power, and
+# driver-breakage risk.
+#
+# Switch to the GPU when any of these becomes true:
+#   - more than ~4-5 cameras
+#   - a detect stream at 1080p or high fps
+#   - face_recognition / lpr / semantic_search enabled (genuinely GPU-hungry)
+#   - a larger model (yolov9-s/m at 640) for better accuracy at distance
+#
+# To switch back: uncomment the onnx block below, delete the cpu1 block, set
+# ffmpeg.hwaccel_args to preset-nvidia, use the -tensorrt image and restore the
+# deploy: block in docker-compose.yml, then run scripts/export-model.sh.
+detectors:
+  cpu1:
+    type: cpu
+
+#detectors:
+#  onnx:
+#    type: onnx
+#
+#model:
+#  model_type: yolo-generic
+#  width: 320
+#  height: 320
+#  input_tensor: nchw
+#  input_dtype: float
+#  path: /config/model_cache/yolov9-t-320.onnx
+#  labelmap_path: /labelmap/coco-80.txt
+
+# ---------------------------------------------------------------------------
+# ffmpeg
+# ---------------------------------------------------------------------------
+ffmpeg:
+  # No hardware acceleration. Measured cost of software decoding here is 2.1%
+  # of one core, because the record stream is copied rather than decoded and
+  # the detect stream is only 512x288. Set to preset-nvidia if you move to the
+  # GPU detector.
+  hwaccel_args: ""
+
+  # preset-rtsp-generic uses TCP transport. Prefer it over UDP: UDP RTSP is
+  # trivially spoofable by anything on the same network segment.
+  input_args: preset-rtsp-generic
+
+  # Wait 10s before reconnecting to a dead camera. Reconnecting faster tends
+  # to exhaust the limited concurrent-stream slots most cameras have.
+  retry_interval: 10
+
+# ---------------------------------------------------------------------------
+# Detection defaults (per-camera overrides allowed)
+# ---------------------------------------------------------------------------
+detect:
+  enabled: true
+  width: 1280
+  height: 720
+  fps: 5
+
+objects:
+  track:
+    - person
+    - car
+    - dog
+    - cat
+
+  filters:
+    person:
+      min_score: 0.5
+      threshold: 0.7
+    car:
+      min_score: 0.5
+      threshold: 0.7
+
+motion:
+  # Ignore small lighting shifts and sensor noise. Tune in the UI under
+  # Settings > Motion Tuner once cameras are live — a too-sensitive setting
+  # burns GPU and buries real events in false alerts.
+  threshold: 30
+  contour_area: 10
+
+# ---------------------------------------------------------------------------
+# Recording and retention
+# ---------------------------------------------------------------------------
+# Retention is a privacy control, not just a disk-space one: footage you no
+# longer hold cannot be stolen, subpoenaed, or leaked. Keep the window as
+# short as you can actually live with.
+#
+# MEASURED on the C6N main stream, not estimated: 1111 kbps.
+#   continuous 24/7  = 11.2 GB/camera/day
+#   motion-only      =  2.8 GB/camera/day  (~25% active, typical indoor)
+#
+# Budget at 2 cameras with the settings below, ~263 GB free:
+#   motion 14d      = 2 x 2.8 x 14  ~=  78 GB
+#   alerts 30d      = small — alerts are a subset of motion segments
+#   headroom        = comfortable
+#
+# Three retention tiers, longest wins for any given segment:
+#   continuous - every second, regardless of anything.          OFF here.
+#   motion     - segments where the motion detector fired.      Main tier.
+#   alerts /   - segments belonging to a tracked-object event
+#   detections   (person, car...). Kept longest, they matter most.
+record:
+  enabled: true
+
+  continuous:
+    # 0 = no blanket 24/7 recording. Footage with no motion is discarded.
+    # Set to a number of days only if you want literally everything.
+    days: 0
+
+  motion:
+    # Any segment where motion was detected. This is the tier that answers
+    # "what happened in the hallway on Tuesday" even if Frigate did not
+    # classify an object.
+    days: 14
+
+  alerts:
+    # A tracked object entered a zone / matched an alert rule.
+    pre_capture: 5
+    post_capture: 5
+    retain:
+      days: 30
+      mode: motion
+
+  detections:
+    # A tracked object was seen, without meeting alert criteria.
+    pre_capture: 5
+    post_capture: 5
+    retain:
+      days: 14
+      mode: motion
+
+  # Reclaim expired footage hourly rather than letting it pile up.
+  expire_interval: 60
+
+snapshots:
+  enabled: true
+  bounding_box: true
+  retain:
+    default: 14
+    objects:
+      person: 14
+
+# ---------------------------------------------------------------------------
+# Telemetry
+# ---------------------------------------------------------------------------
+telemetry:
+  # Outbound version check to the internet. Left ON: knowing an update exists
+  # is worth more than the single hostname it discloses, and unpatched NVR
+  # software is a far bigger risk than the check itself.
+  # Set to false if you want the container to make zero outbound calls after
+  # the model is in place.
+  version_check: true
+
+  stats:
+    # Requires CAP_NET_ADMIN + CAP_NET_RAW, which are dropped in
+    # docker-compose.yml. Must stay false.
+    network_bandwidth: false
+    amd_gpu_stats: false
+    intel_gpu_stats: false
+
+logger:
+  default: info
+
+# ---------------------------------------------------------------------------
+# go2rtc — restreaming
+# ---------------------------------------------------------------------------
+# Frigate pulls each camera stream once and re-serves it, so the camera is not
+# hit by a separate connection for every viewer. Ports 8554/8555 are not
+# published in docker-compose.yml, so this stays inside the Docker network.
+go2rtc:
+  streams:
+    # EZVIZ CS-C6N at 192.168.1.253.
+    # Username is always `admin`; the password is the camera's 6-letter
+    # VERIFICATION CODE from its sticker, held in .env.
+    #
+    # NOTE: this camera answers *any* RTSP path with the main stream, so a
+    # typo in the sub-stream path silently gives you 1080p on the detect
+    # feed and quietly triples your GPU load. Only these two paths are real:
+    #   /Streaming/Channels/101 -> 1920x1080 @ 15fps  (main)
+    #   /Streaming/Channels/102 ->  512x288  @  8fps  (sub)
+    indoor:
+      - rtsp://admin:{FRIGATE_RTSP_PASSWORD}@192.168.1.253:554/Streaming/Channels/101
+    indoor_sub:
+      - rtsp://admin:{FRIGATE_RTSP_PASSWORD}@192.168.1.253:554/Streaming/Channels/102
+
+    # --- CAMERA 2 --------------------------------------------------------
+    # Find the working paths first:
+    #   ./scripts/find-camera.sh                          # get its IP
+    #   ./scripts/find-camera.sh <ip> <password>          # get its paths
+    #
+    # If it uses a different password from the EZVIZ, add a second variable
+    # to .env (e.g. FRIGATE_CAM2_PASSWORD) and reference it here — any name
+    # starting with FRIGATE_ can be substituted.
+    #
+    #camera2:
+    #  - rtsp://user:{FRIGATE_CAM2_PASSWORD}@192.168.1.XXX:554/MAIN-PATH
+    #camera2_sub:
+    #  - rtsp://user:{FRIGATE_CAM2_PASSWORD}@192.168.1.XXX:554/SUB-PATH
+
+  # If you ever publish port 8554, uncomment this first. Without it the
+  # restream is completely unauthenticated.
+  #rtsp:
+  #  username: "frigate"
+  #  password: "{FRIGATE_RTSP_PASSWORD}"
+
+# ---------------------------------------------------------------------------
+# Cameras
+# ---------------------------------------------------------------------------
+# Two-stream pattern, which is what you want on every camera that supports it:
+#   sub stream  (low res)  -> detect  : cheap to run object detection on
+#   main stream (full res) -> record  : full quality footage, copied not
+#                                       re-encoded, so it costs almost no CPU
+cameras:
+  # Rename this to wherever the camera actually is (living_room, hallway...).
+  # The name must match the go2rtc stream names above.
+  indoor:
+    enabled: true
+    ffmpeg:
+      inputs:
+        - path: rtsp://127.0.0.1:8554/indoor_sub
+          input_args: preset-rtsp-restream
+          roles:
+            - detect
+        - path: rtsp://127.0.0.1:8554/indoor
+          input_args: preset-rtsp-restream
+          roles:
+            - record
+      # Audio is deliberately NOT given a role. Both streams carry AAC, but
+      # recording audio of people indoors carries legal weight in a lot of
+      # places that recording video does not. Add an `audio` role only if you
+      # have decided you want that.
+
+    detect:
+      # Must match the sub-stream exactly. This camera reports 512x288 @ 8fps.
+      # If you raise the sub-stream resolution in EZVIZ Studio, change these
+      # to match or detection boxes will be misaligned.
+      width: 512
+      height: 288
+      fps: 5
+
+    live:
+      streams:
+        Main: indoor
+        Sub: indoor_sub
+
+  # --- CAMERA 2 ----------------------------------------------------------
+  # Uncomment together with the go2rtc block above. Names must match.
+  # Set detect.width/height to the SUB stream's real resolution — check it
+  # with ffprobe, do not assume. Getting this wrong is silent: detection
+  # still runs, just at the wrong scale and much higher cost.
+  #
+  #camera2:
+  #  enabled: true
+  #  ffmpeg:
+  #    inputs:
+  #      - path: rtsp://127.0.0.1:8554/camera2_sub
+  #        input_args: preset-rtsp-restream
+  #        roles:
+  #          - detect
+  #      - path: rtsp://127.0.0.1:8554/camera2
+  #        input_args: preset-rtsp-restream
+  #        roles:
+  #          - record
+  #  detect:
+  #    width: 640
+  #    height: 360
+  #    fps: 5
+  #  live:
+  #    streams:
+  #      Main: camera2
+  #      Sub: camera2_sub
+
+    # Motion masks: paint out anything that moves but is never an event —
+    # a road, a neighbour's driveway, a tree. This is a privacy control too,
+    # since masked regions do not generate stored events.
+    # Draw these in the UI (Settings > Masks & Zones), then paste here.
+    #motion:
+    #  mask:
+    #    - 0,0,0.4,0,0.4,0.2,0,0.2
+
+    #zones:
+    #  driveway:
+    #    coordinates: 0.1,0.9,0.9,0.9,0.9,0.5,0.1,0.5
+    #    objects:
+    #      - person
+    #      - car
+
+
+# ---------------------------------------------------------------------------
+# Optional AI features — all default OFF
+# ---------------------------------------------------------------------------
+# semantic_search, face_recognition, and lpr run entirely locally, but each
+# one builds a searchable index of people and vehicles around your home. Only
+# enable what you will actually use.
+semantic_search:
+  enabled: false
+
+face_recognition:
+  enabled: false
+
+lpr:
+  enabled: false
+
+# GenAI (object descriptions written by an LLM) is off because no top-level
+# `genai.provider` is configured here. Configuring one would upload snapshots
+# from inside your home to OpenAI/Gemini/an Ollama host. As written, no footage
+# ever leaves this machine.

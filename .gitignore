@@ -1,0 +1,27 @@
+# Camera and MQTT passwords
+.env
+
+# Recordings, snapshots, exports — video of the inside of your home
+storage/
+
+# Runtime state Frigate writes into the config directory
+config/frigate.db
+config/frigate.db-*
+config/model_cache/
+config/certs/
+config/exports/
+config/*.log
+
+# Runtime search index stats
+config/.search_stats.json
+
+# Session signing key -- anyone holding this can forge Frigate auth tokens
+config/.jwt_secret
+
+# Runtime state and database backups Frigate writes into the config dir
+config/backup.db
+config/backup.db-*
+config/.exports
+config/.timeline
+config/.vacuum
+config/.search_stats.json
